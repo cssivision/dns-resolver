@@ -401,12 +401,10 @@ impl ResolvConf {
     }
 
     fn parse_nameserver(&mut self, mut words: SplitWhitespace) -> Result<(), Error> {
-        use std::net::ToSocketAddrs;
-
-        for addr in (next_word(&mut words)?, 53).to_socket_addrs()? {
-            self.servers.push(ServerConf::new(addr, Transport::Udp));
-            self.servers.push(ServerConf::new(addr, Transport::Tcp));
-        }
+        let ip = IpAddr::from_str(next_word(&mut words)?)?;
+        let addr = SocketAddr::new(ip, 53);
+        self.servers.push(ServerConf::new(addr, Transport::Udp));
+        self.servers.push(ServerConf::new(addr, Transport::Tcp));
         no_more_words(words)
     }
 
@@ -723,6 +721,12 @@ impl convert::From<name::FromStrError> for Error {
 
 impl convert::From<::std::num::ParseIntError> for Error {
     fn from(_: ::std::num::ParseIntError) -> Error {
+        Error::ParseError
+    }
+}
+
+impl convert::From<::std::net::AddrParseError> for Error {
+    fn from(_: ::std::net::AddrParseError) -> Error {
         Error::ParseError
     }
 }
