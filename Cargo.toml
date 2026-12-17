@@ -1,17 +1,15 @@
 [package]
 name = "dns-resolver"
-version = "0.2.15"
+version = "0.3.0"
 authors = ["cssivision <cssivision@gmail.com>"]
 license = "MIT"
 repository = "https://github.com/cssivision/dns-resolver"
 description = "dns resolver based on future"
 readme = "README.md"
-edition = "2018"
+edition = "2021"
 
 [dependencies]
 awak = "0.2"
-domain = { version = "0.11", features = ["smallvec"] }
+bytes = "1"
+domain = { version = "0.13", features = ["bytes"] }
 futures-util = { version = "0.3", default-features = false, features = ["io"] }
-lru_time_cache = "0.11"
-smallvec = "1"
-

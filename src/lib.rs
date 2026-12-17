@@ -1,37 +1,40 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Deref;
-use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use awak::{
     net::{TcpStream, UdpSocket},
     time::timeout,
 };
-use domain::base::iana::{Rcode, Rtype};
+use bytes::Bytes;
+use domain::base::iana::{OptRcode, Rcode};
 use domain::base::message::Message;
 use domain::base::message_builder::{AdditionalBuilder, MessageBuilder, StreamTarget};
 use domain::base::name::{Name, ToName};
 use domain::base::question::Question;
-use domain::rdata::{Aaaa, A};
 use futures_util::{AsyncReadExt, AsyncWriteExt};
-use lru_time_cache::LruCache;
 
-const DEFAULT_CACHE_EXPIRE: Duration = Duration::from_secs(10 * 60);
-const DEFAULT_CACHE_CAPACITY: usize = 1024;
-
+mod cache;
 mod conf;
+mod host;
 
-pub use conf::{ResolvConf, ResolvOptions};
-use conf::{ServerConf, Transport};
+use cache::DnsCache;
+pub use conf::{Error as ConfError, IpStrategy, ResolvConf, ResolvOptions, ServerConf, Transport};
 
+//------------ Resolver ------------------------------------------------------
+
+#[derive(Clone)]
 pub struct Resolver {
+    inner: Arc<ResolverInner>,
+}
+
+struct ResolverInner {
     preferred: ServerList,
     stream: ServerList,
     options: ResolvOptions,
-    lru_cache: Mutex<LruCache<String, (Vec<IpAddr>, Instant)>>,
+    cache: DnsCache,
 }
 
 impl Resolver {
@@ -40,165 +43,73 @@ impl Resolver {
     }
 
     pub fn from_conf(conf: ResolvConf) -> Self {
+        let preferred = ServerList::from_conf(&conf, |s| s.transport.is_preferred());
+        let stream = ServerList::from_conf(&conf, |s| s.transport.is_stream());
+        let cache = DnsCache::new(conf.options.cache_size);
         Resolver {
-            preferred: ServerList::from_conf(&conf, |s| s.transport.is_preferred()),
-            stream: ServerList::from_conf(&conf, |s| s.transport.is_stream()),
-            options: conf.options,
-            lru_cache: Mutex::new(LruCache::with_expiry_duration_and_capacity(
-                DEFAULT_CACHE_EXPIRE,
-                DEFAULT_CACHE_CAPACITY,
-            )),
+            inner: Arc::new(ResolverInner {
+                preferred,
+                stream,
+                options: conf.options,
+                cache,
+            }),
         }
     }
 
-    fn options(&self) -> &ResolvOptions {
-        &self.options
+    pub fn options(&self) -> &ResolvOptions {
+        &self.inner.options
+    }
+
+    pub fn clear_cache(&self) {
+        self.inner.cache.clear();
     }
 
     pub async fn query<N: ToName, Q: Into<Question<N>>>(&self, question: Q) -> io::Result<Answer> {
-        Query::new(self)?
-            .run(Query::create_message(question.into(), self.options.recurse))
+        self.query_inner(question.into(), true).await
+    }
+
+    pub(crate) async fn query_raw<N: ToName, Q: Into<Question<N>>>(
+        &self,
+        question: Q,
+    ) -> io::Result<Answer> {
+        self.query_inner(question.into(), false).await
+    }
+
+    async fn query_inner<N: ToName>(
+        &self,
+        question: Question<N>,
+        adapt_wire: bool,
+    ) -> io::Result<Answer> {
+        let orig_qname: Name<Bytes> = question.qname().to_name();
+        let qtype = question.qtype();
+        let qclass = question.qclass();
+        let resolver = self.clone();
+
+        self.inner
+            .cache
+            .resolve_or_fetch(
+                orig_qname.clone(),
+                qclass,
+                qtype,
+                self.options(),
+                adapt_wire,
+                move || async move {
+                    let q = Question::new(orig_qname, qtype, qclass);
+                    Query::new(&resolver)?
+                        .run(Query::create_message(q, resolver.options().recurse))
+                        .await
+                },
+            )
             .await
-    }
-
-    fn try_resolve_from_cache(&self, key: &str) -> Option<Vec<IpAddr>> {
-        let mut cache = self.lru_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((ips, expire_at)) = cache.get(key) {
-            if Instant::now() < *expire_at {
-                return Some(ips.clone());
-            }
-            cache.remove(key);
-        }
-        None
-    }
-
-    fn insert_into_cache(&self, key: &str, val: Vec<IpAddr>, ttl: Duration) {
-        if val.is_empty() || ttl.is_zero() {
-            return;
-        }
-        let ttl = ttl.min(DEFAULT_CACHE_EXPIRE);
-        let expire_at = Instant::now() + ttl;
-        let mut cache = self.lru_cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.insert(key.to_string(), (val, expire_at));
     }
 
     pub async fn lookup_host<T: AsRef<str>>(&self, host: T) -> io::Result<Vec<IpAddr>> {
-        let host = host.as_ref();
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            return Ok(vec![ip]);
-        }
-
-        let cache_key = normalize_cache_key(host);
-        if let Some(v) = self.try_resolve_from_cache(&cache_key) {
-            return Ok(v);
-        }
-
-        let qname = Name::<Vec<u8>>::from_str(host)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let (res_a, res_aaaa) = if self.options.single_request {
-            let a = self.query((&qname, Rtype::A)).await;
-            let aaaa = self.query((&qname, Rtype::AAAA)).await;
-            (a, aaaa)
-        } else {
-            futures_util::future::join(
-                self.query((&qname, Rtype::A)),
-                self.query((&qname, Rtype::AAAA)),
-            )
-            .await
-        };
-
-        let v4 = eval_answer(res_a);
-        let v6 = eval_answer(res_aaaa);
-
-        let all_ok = v4.is_ok() && v6.is_ok();
-        let (first, second) = if self.options.use_inet6 {
-            (v6, v4)
-        } else {
-            (v4, v6)
-        };
-
-        let mut ips = Vec::new();
-        let mut min_ttl: Option<Duration> = None;
-        let mut non_not_found_err: Option<io::Error> = None;
-        let mut last_err: Option<io::Error> = None;
-
-        for res in [first, second] {
-            match res {
-                Ok((family_ips, family_ttl)) => {
-                    ips.extend(family_ips);
-                    if let Some(ttl) = family_ttl {
-                        min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
-                    }
-                }
-                Err(err) => {
-                    if err.kind() != io::ErrorKind::NotFound && non_not_found_err.is_none() {
-                        non_not_found_err = Some(err);
-                    } else if last_err.is_none() {
-                        last_err = Some(err);
-                    }
-                }
-            }
-        }
-
-        if ips.is_empty() {
-            if let Some(err) = non_not_found_err.or(last_err) {
-                return Err(err);
-            }
-        } else if all_ok {
-            if let Some(ttl) = min_ttl {
-                self.insert_into_cache(&cache_key, ips.clone(), ttl);
-            }
-        }
-
-        Ok(ips)
+        host::lookup_host(self, host.as_ref()).await
     }
 
     pub async fn query_message(&self, message: QueryMessage) -> io::Result<Answer> {
         Query::new(self)?.run(message).await
     }
-}
-
-fn eval_answer(res: io::Result<Answer>) -> io::Result<(Vec<IpAddr>, Option<Duration>)> {
-    let answer = res?;
-    match answer.header().rcode() {
-        Rcode::NOERROR => {}
-        Rcode::NXDOMAIN => return Err(io::Error::new(io::ErrorKind::NotFound, "no such host")),
-        rcode => {
-            return Err(io::Error::other(format!(
-                "dns query failed with rcode: {}",
-                rcode
-            )));
-        }
-    }
-
-    let msg = answer.for_slice();
-    let name = msg.canonical_name();
-    let records = msg
-        .answer()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
-    let mut ips = Vec::new();
-    let mut min_ttl: Option<Duration> = None;
-    for record in records.flatten() {
-        if Some(record.owner()) != name {
-            continue;
-        }
-        let ip = if let Ok(Some(rec)) = record.to_record::<A>() {
-            IpAddr::V4(rec.data().addr())
-        } else if let Ok(Some(rec)) = record.to_record::<Aaaa>() {
-            IpAddr::V6(rec.data().addr())
-        } else {
-            continue;
-        };
-        ips.push(ip);
-        let ttl = Duration::from_secs(u64::from(record.ttl().as_secs()));
-        min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
-    }
-    Ok((ips, min_ttl))
-}
-
-fn normalize_cache_key(host: &str) -> String {
-    host.trim_end_matches('.').to_ascii_lowercase()
 }
 
 impl Default for Resolver {
@@ -207,7 +118,9 @@ impl Default for Resolver {
     }
 }
 
-pub struct Query<'a> {
+//------------ Query ---------------------------------------------------------
+
+struct Query<'a> {
     resolver: &'a Resolver,
     preferred: bool,
     attempt: usize,
@@ -216,19 +129,26 @@ pub struct Query<'a> {
 }
 
 impl<'a> Query<'a> {
-    pub fn new(resolver: &'a Resolver) -> io::Result<Self> {
-        let (preferred, counter) = if resolver.options().use_vc || resolver.preferred.is_empty() {
-            if resolver.stream.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "no servers available",
-                ));
-            }
-            (false, resolver.stream.counter(resolver.options().rotate))
-        } else {
-            (true, resolver.preferred.counter(resolver.options().rotate))
-        };
-        Ok(Query {
+    fn new(resolver: &'a Resolver) -> io::Result<Self> {
+        let (preferred, counter) =
+            if resolver.options().use_vc || resolver.inner.preferred.is_empty() {
+                if resolver.inner.stream.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "no servers available",
+                    ));
+                }
+                (
+                    false,
+                    resolver.inner.stream.counter(resolver.options().rotate),
+                )
+            } else {
+                (
+                    true,
+                    resolver.inner.preferred.counter(resolver.options().rotate),
+                )
+            };
+        Ok(Self {
             resolver,
             preferred,
             attempt: 0,
@@ -237,28 +157,30 @@ impl<'a> Query<'a> {
         })
     }
 
-    pub async fn run(mut self, mut message: QueryMessage) -> io::Result<Answer> {
+    async fn run(mut self, mut message: QueryMessage) -> io::Result<Answer> {
         let manage_edns = message.counts().arcount() == 0;
         loop {
             match self.run_query(&mut message, manage_edns).await {
                 Ok(answer) => {
-                    if answer.header().rcode() == Rcode::FORMERR
+                    let rcode = answer.opt_rcode();
+                    if matches!(rcode, OptRcode::FORMERR | OptRcode::BADVERS)
                         && manage_edns
                         && self.current_server().does_edns()
                     {
                         self.current_server().disable_edns();
                         continue;
-                    } else if answer.header().rcode() == Rcode::SERVFAIL {
-                        self.update_error_servfail(answer);
+                    }
+                    if matches!(
+                        rcode,
+                        OptRcode::SERVFAIL | OptRcode::REFUSED | OptRcode::NOTIMP
+                    ) {
+                        self.error = Ok(answer);
                     } else if answer.header().tc()
                         && self.preferred
                         && !self.resolver.options().ign_tc
+                        && self.switch_to_stream()
                     {
-                        if self.switch_to_stream() {
-                            continue;
-                        } else {
-                            return Ok(answer);
-                        }
+                        continue;
                     } else {
                         return Ok(answer);
                     }
@@ -280,11 +202,7 @@ impl<'a> Query<'a> {
         message.additional()
     }
 
-    async fn run_query(
-        &mut self,
-        message: &mut QueryMessage,
-        manage_edns: bool,
-    ) -> io::Result<Answer> {
+    async fn run_query(&self, message: &mut QueryMessage, manage_edns: bool) -> io::Result<Answer> {
         let server = self.current_server();
         server.prepare_message(message, manage_edns);
         server.query(message).await
@@ -292,35 +210,35 @@ impl<'a> Query<'a> {
 
     fn current_server(&self) -> &ServerInfo {
         let list = if self.preferred {
-            &self.resolver.preferred
+            &self.resolver.inner.preferred
         } else {
-            &self.resolver.stream
+            &self.resolver.inner.stream
         };
         self.counter.info(list)
     }
 
     fn update_error(&mut self, err: io::Error) {
         if err.kind() != io::ErrorKind::TimedOut && self.error.is_err() {
-            self.error = Err(err)
+            self.error = Err(err);
         }
     }
 
-    fn update_error_servfail(&mut self, answer: Answer) {
-        self.error = Ok(answer)
-    }
-
     fn switch_to_stream(&mut self) -> bool {
-        if !self.preferred || self.resolver.stream.is_empty() {
+        if !self.preferred || self.resolver.inner.stream.is_empty() {
             return false;
         }
         self.preferred = false;
         self.attempt = 0;
-        self.counter = self.resolver.stream.counter(self.resolver.options().rotate);
+        self.counter = self
+            .resolver
+            .inner
+            .stream
+            .counter(self.resolver.options().rotate);
         true
     }
 
     fn next_server(&mut self) -> bool {
-        if self.counter.next() {
+        if self.counter.advance() {
             return true;
         }
         self.attempt += 1;
@@ -329,10 +247,14 @@ impl<'a> Query<'a> {
         }
         self.counter = if self.preferred {
             self.resolver
+                .inner
                 .preferred
                 .counter(self.resolver.options().rotate)
         } else {
-            self.resolver.stream.counter(self.resolver.options().rotate)
+            self.resolver
+                .inner
+                .stream
+                .counter(self.resolver.options().rotate)
         };
         true
     }
@@ -340,49 +262,84 @@ impl<'a> Query<'a> {
 
 pub type QueryMessage = AdditionalBuilder<StreamTarget<Vec<u8>>>;
 
-#[derive(Clone)]
+//------------ Answer --------------------------------------------------------
+
+#[derive(Clone, Debug)]
 pub struct Answer {
-    message: Message<Vec<u8>>,
+    message: Message<Bytes>,
 }
 
 impl Answer {
     pub fn is_final(&self) -> bool {
-        (self.message.header().rcode() == Rcode::NOERROR
-            || self.message.header().rcode() == Rcode::NXDOMAIN)
-            && !self.message.header().tc()
+        matches!(
+            self.message.opt_rcode(),
+            OptRcode::NOERROR | OptRcode::NXDOMAIN
+        ) && !self.message.header().tc()
     }
 
     pub fn is_truncated(&self) -> bool {
         self.message.header().tc()
     }
 
-    pub fn into_message(self) -> Message<Vec<u8>> {
+    pub fn into_message(self) -> Message<Bytes> {
         self.message
+    }
+}
+
+impl From<Message<Bytes>> for Answer {
+    fn from(message: Message<Bytes>) -> Self {
+        Self { message }
     }
 }
 
 impl From<Message<Vec<u8>>> for Answer {
     fn from(message: Message<Vec<u8>>) -> Self {
-        Answer { message }
+        let bytes = Bytes::from(message.into_octets());
+        Self {
+            message: Message::from_octets(bytes).expect("valid Message<Vec<u8>> octets"),
+        }
     }
 }
 
-#[derive(Clone, Debug)]
+impl Deref for Answer {
+    type Target = Message<Bytes>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.message
+    }
+}
+
+impl AsRef<Message<Bytes>> for Answer {
+    fn as_ref(&self) -> &Message<Bytes> {
+        &self.message
+    }
+}
+
+//------------ ServerInfo & ServerList ---------------------------------------
+
+#[derive(Debug)]
 struct ServerInfo {
     conf: ServerConf,
-    edns: Arc<AtomicBool>,
+    edns: AtomicBool,
 }
 
 impl ServerInfo {
-    pub fn does_edns(&self) -> bool {
+    fn new(conf: ServerConf) -> Self {
+        Self {
+            conf,
+            edns: AtomicBool::new(true),
+        }
+    }
+
+    fn does_edns(&self) -> bool {
         self.edns.load(Ordering::Relaxed)
     }
 
-    pub fn disable_edns(&self) {
+    fn disable_edns(&self) {
         self.edns.store(false, Ordering::Relaxed);
     }
 
-    pub fn prepare_message(&self, query: &mut QueryMessage, manage_edns: bool) {
+    fn prepare_message(&self, query: &mut QueryMessage, manage_edns: bool) {
         query.header_mut().set_random_id();
         if manage_edns {
             query.rewind();
@@ -397,7 +354,7 @@ impl ServerInfo {
         }
     }
 
-    pub async fn query(&self, query: &QueryMessage) -> io::Result<Answer> {
+    async fn query(&self, query: &QueryMessage) -> io::Result<Answer> {
         let res = match self.conf.transport {
             Transport::Udp => {
                 timeout(
@@ -415,15 +372,15 @@ impl ServerInfo {
             }
         };
         match res {
-            Ok(Ok(answer)) => Ok(answer),
-            Ok(Err(err)) => Err(err),
+            Ok(inner) => inner,
             Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "request timed out")),
         }
     }
 
-    pub async fn tcp_query(query: &QueryMessage, addr: SocketAddr) -> io::Result<Answer> {
+    async fn tcp_query(query: &QueryMessage, addr: SocketAddr) -> io::Result<Answer> {
         let sock = &mut TcpStream::connect(addr).await?;
         sock.write_all(query.as_target().as_stream_slice()).await?;
+        let query_msg = query.as_message();
 
         loop {
             let mut len_buf = [0u8; 2];
@@ -431,8 +388,8 @@ impl ServerInfo {
             let len = u16::from_be_bytes(len_buf) as usize;
             let mut buf = vec![0u8; len];
             sock.read_exact(&mut buf).await?;
-            if let Ok(answer) = Message::from_octets(buf) {
-                if answer.is_answer(&query.as_message()) {
+            if let Ok(answer) = Message::from_octets(Bytes::from(buf)) {
+                if Self::is_valid_answer(&query_msg, answer.for_slice()) {
                     return Ok(answer.into());
                 }
             } else {
@@ -441,7 +398,7 @@ impl ServerInfo {
         }
     }
 
-    pub async fn udp_query(
+    async fn udp_query(
         query: &QueryMessage,
         addr: SocketAddr,
         recv_size: usize,
@@ -453,19 +410,43 @@ impl ServerInfo {
         if sent != dgram.len() {
             return Err(io::Error::other("short UDP send"));
         }
+        let query_msg = query.as_message();
+        let mut buf = vec![0u8; recv_size];
         loop {
-            let mut buf = vec![0; recv_size];
             let len = sock.recv(&mut buf).await?;
-            buf.truncate(len);
-            let answer = match Message::from_octets(buf) {
-                Ok(answer) => answer,
-                Err(_) => continue,
+            let slice = &buf[..len];
+            let Ok(parsed) = Message::from_octets(slice) else {
+                continue;
             };
-            if !answer.is_answer(&query.as_message()) {
+            if !Self::is_valid_answer(&query_msg, parsed.for_slice()) {
                 continue;
             }
+            let answer = Message::from_octets(Bytes::copy_from_slice(slice))
+                .expect("validated slice octets");
             return Ok(answer.into());
         }
+    }
+
+    fn is_valid_answer(query: &Message<&[u8]>, answer: &Message<[u8]>) -> bool {
+        let answer_header = answer.header();
+        let answer_hcounts = answer.header_counts();
+
+        if !answer_header.qr() || answer_header.id() != query.header().id() {
+            return false;
+        }
+
+        // Servers rejecting malformed or EDNS queries (e.g. FORMERR, REFUSED, NOTIMP)
+        // frequently reply with a 12-byte header-only packet (all section counts == 0).
+        if answer_header.rcode() != Rcode::NOERROR
+            && answer_hcounts.qdcount() == 0
+            && answer_hcounts.ancount() == 0
+            && answer_hcounts.nscount() == 0
+            && answer_hcounts.arcount() == 0
+        {
+            return true;
+        }
+
+        answer.is_answer(query)
     }
 
     fn udp_bind(v4: bool) -> io::Result<UdpSocket> {
@@ -478,103 +459,65 @@ impl ServerInfo {
     }
 }
 
-impl From<ServerConf> for ServerInfo {
-    fn from(conf: ServerConf) -> Self {
-        ServerInfo {
-            conf,
-            edns: Arc::new(AtomicBool::new(true)),
-        }
-    }
-}
-
-impl<'a> From<&'a ServerConf> for ServerInfo {
-    fn from(conf: &'a ServerConf) -> Self {
-        conf.clone().into()
-    }
-}
-
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct ServerList {
     servers: Vec<ServerInfo>,
-    start: Arc<AtomicUsize>,
+    start: AtomicUsize,
 }
 
 impl ServerList {
-    pub fn from_conf<F>(conf: &ResolvConf, filter: F) -> Self
+    fn from_conf<F>(conf: &ResolvConf, filter: F) -> Self
     where
         F: Fn(&ServerConf) -> bool,
     {
-        ServerList {
-            servers: {
-                conf.servers
-                    .iter()
-                    .filter(|f| filter(f))
-                    .map(Into::into)
-                    .collect()
-            },
-            start: Arc::new(AtomicUsize::new(0)),
+        Self {
+            servers: conf
+                .servers
+                .iter()
+                .filter(|f| filter(f))
+                .map(|s| {
+                    let mut sc = s.clone();
+                    sc.request_timeout = s.effective_timeout(&conf.options);
+                    ServerInfo::new(sc)
+                })
+                .collect(),
+            start: AtomicUsize::new(0),
         }
     }
 
-    pub fn is_empty(&self) -> bool {
+    const fn is_empty(&self) -> bool {
         self.servers.is_empty()
     }
 
-    pub fn counter(&self, rotate: bool) -> ServerListCounter {
-        let res = ServerListCounter::new(self);
-        if rotate {
-            self.rotate()
-        }
-        res
-    }
-
-    pub fn iter(&self) -> ServerListIter<'_> {
-        ServerListIter::new(self)
-    }
-
-    pub fn rotate(&self) {
-        self.start.fetch_add(1, Ordering::SeqCst);
+    fn counter(&self, rotate: bool) -> ServerListCounter {
+        let start = if rotate {
+            self.start.fetch_add(1, Ordering::Relaxed)
+        } else {
+            self.start.load(Ordering::Relaxed)
+        };
+        ServerListCounter::new(self.servers.len(), start)
     }
 }
 
-impl<'a> IntoIterator for &'a ServerList {
-    type Item = &'a ServerInfo;
-    type IntoIter = ServerListIter<'a>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
-    }
-}
-
-impl Deref for ServerList {
-    type Target = [ServerInfo];
-
-    fn deref(&self) -> &Self::Target {
-        self.servers.as_ref()
-    }
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct ServerListCounter {
     cur: usize,
     end: usize,
 }
 
 impl ServerListCounter {
-    fn new(list: &ServerList) -> Self {
-        if list.servers.is_empty() {
-            return ServerListCounter { cur: 0, end: 0 };
+    const fn new(len: usize, start: usize) -> Self {
+        if len == 0 {
+            return Self { cur: 0, end: 0 };
         }
-
-        let start = list.start.load(Ordering::Relaxed) % list.servers.len();
-        ServerListCounter {
-            cur: start,
-            end: start + list.servers.len(),
+        let cur = start % len;
+        Self {
+            cur,
+            end: cur + len,
         }
     }
 
-    #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> bool {
+    const fn advance(&mut self) -> bool {
         let next = self.cur + 1;
         if next < self.end {
             self.cur = next;
@@ -584,69 +527,38 @@ impl ServerListCounter {
         }
     }
 
-    pub fn info<'a>(&self, list: &'a ServerList) -> &'a ServerInfo {
-        &list[self.cur % list.servers.len()]
+    fn info<'a>(&self, list: &'a ServerList) -> &'a ServerInfo {
+        &list.servers[self.cur % list.servers.len()]
     }
 }
 
-#[derive(Clone, Debug)]
-struct ServerListIter<'a> {
-    servers: &'a ServerList,
-    counter: ServerListCounter,
-}
-
-impl<'a> ServerListIter<'a> {
-    fn new(list: &'a ServerList) -> Self {
-        ServerListIter {
-            servers: list,
-            counter: ServerListCounter::new(list),
-        }
-    }
-}
-
-impl<'a> Iterator for ServerListIter<'a> {
-    type Item = &'a ServerInfo;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.counter.cur < self.counter.end {
-            let item = self.counter.info(self.servers);
-            self.counter.cur += 1;
-            Some(item)
-        } else {
-            None
-        }
-    }
-}
-
-impl Deref for Answer {
-    type Target = Message<Vec<u8>>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.message
-    }
-}
-
-impl AsRef<Message<Vec<u8>>> for Answer {
-    fn as_ref(&self) -> &Message<Vec<u8>> {
-        &self.message
-    }
-}
+//============ Testing =======================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use awak::net::TcpListener;
-    use domain::base::iana::Class;
-    use domain::base::Ttl;
+    use domain::base::iana::{Class, Rtype};
+    use domain::base::{Serial, Ttl};
+    use domain::rdata::{Aaaa, Cname, Soa, A};
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::str::FromStr;
+    use std::time::Duration;
 
-    fn build_dns_reply(req_bytes: &[u8], rcode: Rcode, tc: bool, ips: &[(IpAddr, u32)]) -> Vec<u8> {
+    fn build_dns_reply(
+        req_bytes: &[u8],
+        rcode: Rcode,
+        tc: bool,
+        aa: bool,
+        ips: &[(IpAddr, u32)],
+    ) -> Vec<u8> {
         let req = Message::from_octets(req_bytes).unwrap();
         let q = req.first_question().unwrap();
 
         let mut builder = MessageBuilder::new_vec();
         builder.header_mut().set_id(req.header().id());
         builder.header_mut().set_qr(true);
+        builder.header_mut().set_aa(aa);
         builder.header_mut().set_rd(req.header().rd());
         builder.header_mut().set_ra(true);
         builder.header_mut().set_tc(tc);
@@ -671,6 +583,43 @@ mod tests {
         ab.finish()
     }
 
+    fn build_negative_soa_reply(
+        req_bytes: &[u8],
+        rcode: Rcode,
+        soa_rr_ttl: u32,
+        soa_minimum: u32,
+    ) -> Vec<u8> {
+        let req = Message::from_octets(req_bytes).unwrap();
+        let q = req.first_question().unwrap();
+
+        let mut builder = MessageBuilder::new_vec();
+        builder.header_mut().set_id(req.header().id());
+        builder.header_mut().set_qr(true);
+        builder.header_mut().set_aa(true);
+        builder.header_mut().set_rd(req.header().rd());
+        builder.header_mut().set_ra(true);
+        builder.header_mut().set_rcode(rcode);
+
+        let mut qb = builder.question();
+        qb.push(q).unwrap();
+        let mut auth = qb.authority();
+        let zone = Name::<Vec<u8>>::from_str("example.").unwrap();
+        let ns = Name::<Vec<u8>>::from_str("ns1.example.").unwrap();
+        let mbox = Name::<Vec<u8>>::from_str("hostmaster.example.").unwrap();
+        let soa = Soa::new(
+            ns,
+            mbox,
+            Serial(1),
+            Ttl::from_secs(3600),
+            Ttl::from_secs(600),
+            Ttl::from_secs(86400),
+            Ttl::from_secs(soa_minimum),
+        );
+        auth.push((zone, Class::IN, Ttl::from_secs(soa_rr_ttl), soa))
+            .unwrap();
+        auth.finish()
+    }
+
     #[test]
     fn udp_truncated_without_tcp_server_does_not_panic() {
         awak::block_on(async {
@@ -680,7 +629,7 @@ mod tests {
             let server_task = awak::spawn(async move {
                 let mut buf = [0u8; 512];
                 let (len, peer) = server.recv_from(&mut buf).await.unwrap();
-                let reply = build_dns_reply(&buf[..len], Rcode::NOERROR, true, &[]);
+                let reply = build_dns_reply(&buf[..len], Rcode::NOERROR, true, false, &[]);
                 server.send_to(&reply, peer).await.unwrap();
             });
 
@@ -688,7 +637,7 @@ mod tests {
             conf.servers.push(ServerConf::new(addr, Transport::Udp));
             let resolver = Resolver::from_conf(conf);
 
-            let qname = Name::<Vec<u8>>::from_str("example.com").unwrap();
+            let qname = Name::<Bytes>::from_str("example.com").unwrap();
             let answer = resolver.query((&qname, Rtype::A)).await.unwrap();
             assert!(answer.is_truncated());
             server_task.await;
@@ -712,7 +661,7 @@ mod tests {
                 let mut buf = [0u8; 512];
                 for _ in 0..2 {
                     let (len, peer) = udp_server.recv_from(&mut buf).await.unwrap();
-                    let reply = build_dns_reply(&buf[..len], Rcode::NOERROR, true, &[]);
+                    let reply = build_dns_reply(&buf[..len], Rcode::NOERROR, true, false, &[]);
                     udp_server.send_to(&reply, peer).await.unwrap();
                 }
             });
@@ -727,7 +676,7 @@ mod tests {
                     stream.read_exact(&mut qbuf).await.unwrap();
 
                     let reply =
-                        build_dns_reply(&qbuf, Rcode::NOERROR, false, &[(v4, 60), (v6, 60)]);
+                        build_dns_reply(&qbuf, Rcode::NOERROR, false, true, &[(v4, 60), (v6, 60)]);
                     let rlen = (reply.len() as u16).to_be_bytes();
                     stream.write_all(&rlen).await.unwrap();
                     stream.write_all(&reply).await.unwrap();
@@ -739,10 +688,11 @@ mod tests {
             conf.servers.push(ServerConf::new(tcp_addr, Transport::Tcp));
             let resolver = Resolver::from_conf(conf);
 
+            // Default IpStrategy::Ipv6AndIpv4 returns IPv6 before IPv4.
             let ips = resolver.lookup_host("example.com").await.unwrap();
-            assert_eq!(ips, vec![v4, v6]);
+            assert_eq!(ips, vec![v6, v4]);
 
-            // Normalized cache hit (no extra upstream calls needed)
+            // Canonical case-insensitive + trailing-dot cache hit (no extra upstream packets).
             let cached = resolver.lookup_host("EXAMPLE.COM.").await.unwrap();
             assert_eq!(cached, ips);
 
@@ -752,7 +702,7 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_only_and_use_inet6_ordering() {
+    fn ip_strategy_variants_and_single_request() {
         awak::block_on(async {
             let server = UdpSocket::bind("127.0.0.1:0").unwrap();
             let addr = server.local_addr().unwrap();
@@ -762,38 +712,54 @@ mod tests {
 
             let server_task = awak::spawn(async move {
                 let mut buf = [0u8; 512];
-                // 1st lookup_host (ipv6-only.example): A + AAAA
-                for _ in 0..2 {
+                // 1) Ipv4AndIpv6 + single_request=true -> 2 queries
+                // 2) Ipv4Only -> 1 query
+                // 3) Ipv6Only -> 1 query
+                for _ in 0..4 {
                     let (len, peer) = server.recv_from(&mut buf).await.unwrap();
-                    let reply = build_dns_reply(&buf[..len], Rcode::NOERROR, false, &[(v6, 60)]);
-                    server.send_to(&reply, peer).await.unwrap();
-                }
-                // 2nd lookup_host (dual.example with use_inet6): A + AAAA
-                for _ in 0..2 {
-                    let (len, peer) = server.recv_from(&mut buf).await.unwrap();
-                    let reply =
-                        build_dns_reply(&buf[..len], Rcode::NOERROR, false, &[(v4, 60), (v6, 60)]);
+                    let reply = build_dns_reply(
+                        &buf[..len],
+                        Rcode::NOERROR,
+                        false,
+                        false,
+                        &[(v4, 60), (v6, 60)],
+                    );
                     server.send_to(&reply, peer).await.unwrap();
                 }
             });
 
+            // Ipv4AndIpv6 + single_request
             let mut conf = ResolvConf::new();
             conf.options.attempts = 1;
-            conf.options.use_inet6 = true;
+            conf.options.ip_strategy = IpStrategy::Ipv4AndIpv6;
+            conf.options.single_request = true;
             conf.servers.push(ServerConf::new(addr, Transport::Udp));
-            let resolver = Resolver::from_conf(conf);
+            let resolver_v4_first = Resolver::from_conf(conf);
+            assert_eq!(
+                resolver_v4_first.lookup_host("dual.example").await.unwrap(),
+                vec![v4, v6]
+            );
 
+            // Ipv4Only (only 1 packet sent)
+            let mut conf_v4 = ResolvConf::new();
+            conf_v4.options.attempts = 1;
+            conf_v4.options.ip_strategy = IpStrategy::Ipv4Only;
+            conf_v4.servers.push(ServerConf::new(addr, Transport::Udp));
+            let resolver_v4 = Resolver::from_conf(conf_v4);
             assert_eq!(
-                resolver.lookup_host("::1").await.unwrap(),
-                vec![IpAddr::V6(Ipv6Addr::LOCALHOST)]
+                resolver_v4.lookup_host("v4only.example").await.unwrap(),
+                vec![v4]
             );
+
+            // Ipv6Only (only 1 packet sent)
+            let mut conf_v6 = ResolvConf::new();
+            conf_v6.options.attempts = 1;
+            conf_v6.options.ip_strategy = IpStrategy::Ipv6Only;
+            conf_v6.servers.push(ServerConf::new(addr, Transport::Udp));
+            let resolver_v6 = Resolver::from_conf(conf_v6);
             assert_eq!(
-                resolver.lookup_host("ipv6-only.example").await.unwrap(),
+                resolver_v6.lookup_host("v6only.example").await.unwrap(),
                 vec![v6]
-            );
-            assert_eq!(
-                resolver.lookup_host("dual.example").await.unwrap(),
-                vec![v6, v4]
             );
 
             server_task.await;
@@ -815,8 +781,7 @@ mod tests {
                     let mut qbuf = vec![0u8; qlen];
                     stream.read_exact(&mut qbuf).await.unwrap();
 
-                    // Advertise 200 bytes, but only send a valid 12-byte header before closing.
-                    let reply = build_dns_reply(&qbuf, Rcode::NOERROR, false, &[]);
+                    let reply = build_dns_reply(&qbuf, Rcode::NOERROR, false, false, &[]);
                     stream.write_all(&200u16.to_be_bytes()).await.unwrap();
                     stream.write_all(&reply[..12]).await.unwrap();
                 }
@@ -835,7 +800,7 @@ mod tests {
     }
 
     #[test]
-    fn servfail_and_nxdomain_are_not_cached_as_empty_success() {
+    fn servfail_and_nxdomain_without_soa_are_not_cached() {
         awak::block_on(async {
             let server = UdpSocket::bind("127.0.0.1:0").unwrap();
             let addr = server.local_addr().unwrap();
@@ -846,14 +811,14 @@ mod tests {
                 // 1st lookup_host (A + AAAA): SERVFAIL
                 for _ in 0..2 {
                     let (len, peer) = server.recv_from(&mut buf).await.unwrap();
-                    let reply = build_dns_reply(&buf[..len], Rcode::SERVFAIL, false, &[]);
+                    let reply = build_dns_reply(&buf[..len], Rcode::SERVFAIL, false, false, &[]);
                     server.send_to(&reply, peer).await.unwrap();
                 }
 
-                // 2nd lookup_host (A + AAAA): NXDOMAIN
+                // 2nd lookup_host (A + AAAA): NXDOMAIN without SOA -> RFC 2308 §5 must NOT cache
                 for _ in 0..2 {
                     let (len, peer) = server.recv_from(&mut buf).await.unwrap();
-                    let reply = build_dns_reply(&buf[..len], Rcode::NXDOMAIN, false, &[]);
+                    let reply = build_dns_reply(&buf[..len], Rcode::NXDOMAIN, false, false, &[]);
                     server.send_to(&reply, peer).await.unwrap();
                 }
 
@@ -863,6 +828,7 @@ mod tests {
                     let reply = build_dns_reply(
                         &buf[..len],
                         Rcode::NOERROR,
+                        false,
                         false,
                         &[(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 60)],
                     );
@@ -875,14 +841,11 @@ mod tests {
             conf.servers.push(ServerConf::new(addr, Transport::Udp));
             let resolver = Resolver::from_conf(conf);
 
-            // SERVFAIL returns Err and must not poison cache
             assert!(resolver.lookup_host("recover.example").await.is_err());
 
-            // NXDOMAIN returns NotFound and must not poison cache
             let err = resolver.lookup_host("recover.example").await.unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::NotFound);
 
-            // Subsequent query reaches upstream and succeeds
             let ips = resolver.lookup_host("recover.example").await.unwrap();
             assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]);
 
@@ -891,7 +854,7 @@ mod tests {
     }
 
     #[test]
-    fn ip_literal_bypass_and_zero_ttl_not_cached() {
+    fn ip_literal_bypass_and_zero_ttl_not_cached_even_with_min_ttl() {
         awak::block_on(async {
             let server = UdpSocket::bind("127.0.0.1:0").unwrap();
             let addr = server.local_addr().unwrap();
@@ -899,16 +862,322 @@ mod tests {
             let server_task = awak::spawn(async move {
                 let mut buf = [0u8; 512];
                 for last_octet in [10u8, 20u8] {
-                    for _ in 0..2 {
-                        let (len, peer) = server.recv_from(&mut buf).await.unwrap();
-                        let reply = build_dns_reply(
-                            &buf[..len],
-                            Rcode::NOERROR,
-                            false,
-                            &[(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last_octet)), 0)],
-                        );
-                        server.send_to(&reply, peer).await.unwrap();
-                    }
+                    let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+                    let reply = build_dns_reply(
+                        &buf[..len],
+                        Rcode::NOERROR,
+                        false,
+                        false,
+                        &[(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last_octet)), 0)],
+                    );
+                    server.send_to(&reply, peer).await.unwrap();
+                }
+            });
+
+            let mut conf = ResolvConf::new();
+            conf.options.attempts = 1;
+            conf.options.ip_strategy = IpStrategy::Ipv4Only;
+            conf.options.min_cache_ttl = Duration::from_secs(30);
+            conf.servers.push(ServerConf::new(addr, Transport::Udp));
+            let resolver = Resolver::from_conf(conf);
+
+            assert_eq!(
+                resolver.lookup_host("127.0.0.1").await.unwrap(),
+                vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
+            );
+            assert_eq!(
+                resolver.lookup_host("::1").await.unwrap(),
+                vec![IpAddr::V6(Ipv6Addr::LOCALHOST)]
+            );
+
+            // TTL=0 must never be cached even when min_cache_ttl > 0.
+            let ips1 = resolver.lookup_host("dynamic.example").await.unwrap();
+            let ips2 = resolver.lookup_host("dynamic.example").await.unwrap();
+            assert_eq!(ips1, vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10))]);
+            assert_eq!(ips2, vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 20))]);
+
+            server_task.await;
+        });
+    }
+
+    #[test]
+    fn cname_chain_respects_shortest_cname_ttl() {
+        awak::block_on(async {
+            let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = server.local_addr().unwrap();
+
+            let server_task = awak::spawn(async move {
+                let mut buf = [0u8; 512];
+                for last_octet in [1u8, 2u8] {
+                    let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+                    let req = Message::from_octets(&buf[..len]).unwrap();
+                    let q = req.first_question().unwrap();
+
+                    let mut builder = MessageBuilder::new_vec();
+                    builder.header_mut().set_id(req.header().id());
+                    builder.header_mut().set_qr(true);
+                    builder.header_mut().set_rd(true);
+                    builder.header_mut().set_ra(true);
+                    let mut qb = builder.question();
+                    qb.push(q).unwrap();
+
+                    let target = Name::<Vec<u8>>::from_str("cdn.example.").unwrap();
+                    let mut ab = qb.answer();
+                    // Short CNAME TTL = 1s, long A TTL = 300s
+                    ab.push((
+                        q.qname(),
+                        Class::IN,
+                        Ttl::from_secs(1),
+                        Cname::new(target.clone()),
+                    ))
+                    .unwrap();
+                    ab.push((
+                        &target,
+                        Class::IN,
+                        Ttl::from_secs(300),
+                        A::new(Ipv4Addr::new(203, 0, 113, last_octet)),
+                    ))
+                    .unwrap();
+                    let reply = ab.finish();
+                    server.send_to(&reply, peer).await.unwrap();
+                }
+            });
+
+            let mut conf = ResolvConf::new();
+            conf.options.attempts = 1;
+            conf.options.ip_strategy = IpStrategy::Ipv4Only;
+            conf.servers.push(ServerConf::new(addr, Transport::Udp));
+            let resolver = Resolver::from_conf(conf);
+
+            let first = resolver.lookup_host("app.example").await.unwrap();
+            let hit = resolver.lookup_host("app.example").await.unwrap();
+            assert_eq!(first, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))]);
+            assert_eq!(hit, first);
+
+            // Wait for the 1s CNAME TTL to expire (would fail if 300s A TTL were used).
+            awak::time::delay_for(Duration::from_millis(1100)).await;
+
+            let refreshed = resolver.lookup_host("app.example").await.unwrap();
+            assert_eq!(refreshed, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2))]);
+
+            server_task.await;
+        });
+    }
+
+    #[test]
+    fn cname_loop_returns_error() {
+        awak::block_on(async {
+            let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = server.local_addr().unwrap();
+
+            let server_task = awak::spawn(async move {
+                let mut buf = [0u8; 512];
+                let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+                let req = Message::from_octets(&buf[..len]).unwrap();
+                let q = req.first_question().unwrap();
+
+                let mut builder = MessageBuilder::new_vec();
+                builder.header_mut().set_id(req.header().id());
+                builder.header_mut().set_qr(true);
+                builder.header_mut().set_rd(true);
+                builder.header_mut().set_ra(true);
+                let mut qb = builder.question();
+                qb.push(q).unwrap();
+
+                let a_name = Name::<Vec<u8>>::from_str("loop-a.example.").unwrap();
+                let b_name = Name::<Vec<u8>>::from_str("loop-b.example.").unwrap();
+                let mut ab = qb.answer();
+                ab.push((
+                    &a_name,
+                    Class::IN,
+                    Ttl::from_secs(60),
+                    Cname::new(b_name.clone()),
+                ))
+                .unwrap();
+                ab.push((&b_name, Class::IN, Ttl::from_secs(60), Cname::new(a_name)))
+                    .unwrap();
+                let reply = ab.finish();
+                server.send_to(&reply, peer).await.unwrap();
+            });
+
+            let mut conf = ResolvConf::new();
+            conf.options.attempts = 1;
+            conf.options.ip_strategy = IpStrategy::Ipv4Only;
+            conf.servers.push(ServerConf::new(addr, Transport::Udp));
+            let resolver = Resolver::from_conf(conf);
+
+            let err = resolver.lookup_host("loop-a.example").await.unwrap_err();
+            assert!(err.to_string().contains("CNAME loop"));
+
+            server_task.await;
+        });
+    }
+
+    #[test]
+    fn nxdomain_and_nodata_with_soa_negative_cache() {
+        awak::block_on(async {
+            let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = server.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_srv = Arc::clone(&hits);
+
+            let server_task = awak::spawn(async move {
+                let mut buf = [0u8; 512];
+                // 1) NXDOMAIN with SOA (rr_ttl=300, minimum=1 -> cached for 1s)
+                let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let reply = build_negative_soa_reply(&buf[..len], Rcode::NXDOMAIN, 300, 1);
+                server.send_to(&reply, peer).await.unwrap();
+
+                // 2) NODATA (NOERROR empty answer + SOA minimum=60)
+                let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let reply = build_negative_soa_reply(&buf[..len], Rcode::NOERROR, 300, 60);
+                server.send_to(&reply, peer).await.unwrap();
+
+                // 3) After 1.1s NXDOMAIN entry expires and recovers with A record
+                let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let reply = build_dns_reply(
+                    &buf[..len],
+                    Rcode::NOERROR,
+                    false,
+                    false,
+                    &[(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)), 60)],
+                );
+                server.send_to(&reply, peer).await.unwrap();
+            });
+
+            let mut conf = ResolvConf::new();
+            conf.options.attempts = 1;
+            conf.options.ip_strategy = IpStrategy::Ipv4Only;
+            conf.servers.push(ServerConf::new(addr, Transport::Udp));
+            let resolver = Resolver::from_conf(conf);
+
+            // First NXDOMAIN hits upstream; second hits negative cache.
+            assert_eq!(
+                resolver
+                    .lookup_host("missing.example")
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::NotFound
+            );
+            assert_eq!(
+                resolver
+                    .lookup_host("missing.example")
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::NotFound
+            );
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+            // First NODATA hits upstream; second hits negative cache.
+            assert!(resolver
+                .lookup_host("nodata.example")
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(resolver
+                .lookup_host("nodata.example")
+                .await
+                .unwrap()
+                .is_empty());
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+            // Wait for SOA minimum=1s on missing.example to expire.
+            awak::time::delay_for(Duration::from_millis(1100)).await;
+            let recovered = resolver.lookup_host("missing.example").await.unwrap();
+            assert_eq!(recovered, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))]);
+            assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+            server_task.await;
+        });
+    }
+
+    #[test]
+    fn cached_answer_clears_aa_and_decrements_ttl() {
+        awak::block_on(async {
+            let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = server.local_addr().unwrap();
+
+            let server_task = awak::spawn(async move {
+                let mut buf = [0u8; 512];
+                let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+                let reply = build_dns_reply(
+                    &buf[..len],
+                    Rcode::NOERROR,
+                    false,
+                    true,
+                    &[(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55)), 30)],
+                );
+                server.send_to(&reply, peer).await.unwrap();
+            });
+
+            let mut conf = ResolvConf::new();
+            conf.options.attempts = 1;
+            conf.servers.push(ServerConf::new(addr, Transport::Udp));
+            let resolver = Resolver::from_conf(conf);
+
+            let q_upper = Name::<Bytes>::from_str("MixedCase.Example").unwrap();
+            let ans1 = resolver.query((&q_upper, Rtype::A)).await.unwrap();
+            assert!(!ans1.header().aa(), "cached answer must clear AA flag");
+            assert_eq!(
+                ans1.first_question().unwrap().qname().to_string(),
+                "MixedCase.Example"
+            );
+
+            awak::time::delay_for(Duration::from_millis(1100)).await;
+
+            let q_lower = Name::<Bytes>::from_str("mixedcase.example").unwrap();
+            let ans2 = resolver.query((&q_lower, Rtype::A)).await.unwrap();
+            assert!(!ans2.header().aa());
+            assert_eq!(
+                ans2.first_question().unwrap().qname().to_string(),
+                "mixedcase.example"
+            );
+            let rr = ans2.answer().unwrap().next().unwrap().unwrap();
+            assert!(
+                rr.ttl().as_secs() <= 29,
+                "expected decremented TTL <= 29, got {}",
+                rr.ttl().as_secs()
+            );
+
+            server_task.await;
+        });
+    }
+
+    #[test]
+    fn singleflight_deduplicates_concurrent_queries_and_survives_cancel() {
+        awak::block_on(async {
+            let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = server.local_addr().unwrap();
+            let upstream_queries = Arc::new(AtomicUsize::new(0));
+            let upstream_queries_srv = Arc::clone(&upstream_queries);
+
+            let server_task = awak::spawn(async move {
+                let mut buf = [0u8; 512];
+                // Expect only 1 A + 1 AAAA packet despite 32 concurrent lookup_host calls!
+                for _ in 0..2 {
+                    let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+                    upstream_queries_srv.fetch_add(1, Ordering::SeqCst);
+                    let reply = build_dns_reply(
+                        &buf[..len],
+                        Rcode::NOERROR,
+                        false,
+                        false,
+                        &[
+                            (IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 60),
+                            (
+                                IpAddr::V6(Ipv6Addr::new(0x2606, 0x2800, 0x220, 1, 0, 0, 0, 1)),
+                                60,
+                            ),
+                        ],
+                    );
+                    // Delay reply so all 32 callers join the inflight entry and task #0 times out.
+                    awak::time::delay_for(Duration::from_millis(80)).await;
+                    server.send_to(&reply, peer).await.unwrap();
                 }
             });
 
@@ -917,19 +1186,284 @@ mod tests {
             conf.servers.push(ServerConf::new(addr, Transport::Udp));
             let resolver = Resolver::from_conf(conf);
 
-            // IP literals resolve immediately without hitting DNS server
+            let r0 = resolver.clone();
+            let cancelled = awak::spawn(async move {
+                timeout(
+                    Duration::from_millis(15),
+                    r0.lookup_host("stampede.example"),
+                )
+                .await
+            });
+
+            let mut tasks = Vec::new();
+            for i in 0..31 {
+                let r = resolver.clone();
+                let name = if i % 2 == 0 {
+                    "stampede.example"
+                } else {
+                    "STAMPEDE.EXAMPLE."
+                };
+                tasks.push(awak::spawn(async move { r.lookup_host(name).await }));
+            }
+
+            assert!(cancelled.await.is_err(), "first waiter should time out");
+            for task in tasks {
+                let ips = task.await.unwrap();
+                assert_eq!(ips.len(), 2);
+            }
+
             assert_eq!(
-                resolver.lookup_host("127.0.0.1").await.unwrap(),
-                vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]
+                upstream_queries.load(Ordering::SeqCst),
+                2,
+                "32 concurrent dual-stack lookups must coalesce into 1 A + 1 AAAA upstream query"
             );
 
-            // TTL=0 must not be cached, so 2nd lookup queries upstream again
-            let ips1 = resolver.lookup_host("dynamic.example").await.unwrap();
-            let ips2 = resolver.lookup_host("dynamic.example").await.unwrap();
-            assert_eq!(ips1, vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10))]);
-            assert_eq!(ips2, vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 20))]);
+            server_task.await;
+        });
+    }
+
+    #[test]
+    fn cname_loop_with_bogus_record_and_dangling_cname_are_not_cached() {
+        awak::block_on(async {
+            let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = server.local_addr().unwrap();
+
+            let server_task = awak::spawn(async move {
+                let mut buf = [0u8; 512];
+
+                // 1) CNAME loop + unrelated A record -> must error AND must NOT enter positive cache
+                {
+                    let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+                    let req = Message::from_octets(&buf[..len]).unwrap();
+                    let q = req.first_question().unwrap();
+
+                    let mut builder = MessageBuilder::new_vec();
+                    builder.header_mut().set_id(req.header().id());
+                    builder.header_mut().set_qr(true);
+                    builder.header_mut().set_rd(true);
+                    builder.header_mut().set_ra(true);
+                    let mut qb = builder.question();
+                    qb.push(q).unwrap();
+
+                    let a_name = Name::<Vec<u8>>::from_str("loop2-a.example.").unwrap();
+                    let b_name = Name::<Vec<u8>>::from_str("loop2-b.example.").unwrap();
+                    let bogus = Name::<Vec<u8>>::from_str("unrelated.example.").unwrap();
+                    let mut ab = qb.answer();
+                    ab.push((
+                        &a_name,
+                        Class::IN,
+                        Ttl::from_secs(300),
+                        Cname::new(b_name.clone()),
+                    ))
+                    .unwrap();
+                    ab.push((&b_name, Class::IN, Ttl::from_secs(300), Cname::new(a_name)))
+                        .unwrap();
+                    ab.push((
+                        &bogus,
+                        Class::IN,
+                        Ttl::from_secs(300),
+                        A::new(Ipv4Addr::new(192, 0, 2, 99)),
+                    ))
+                    .unwrap();
+                    server.send_to(&ab.finish(), peer).await.unwrap();
+                }
+
+                // 2) Second query for loop2-a.example must hit upstream (not cached) and recover
+                {
+                    let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+                    let reply = build_dns_reply(
+                        &buf[..len],
+                        Rcode::NOERROR,
+                        false,
+                        false,
+                        &[(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 100)), 60)],
+                    );
+                    server.send_to(&reply, peer).await.unwrap();
+                }
+            });
+
+            let mut conf = ResolvConf::new();
+            conf.options.attempts = 1;
+            conf.options.ip_strategy = IpStrategy::Ipv4Only;
+            conf.servers.push(ServerConf::new(addr, Transport::Udp));
+            let resolver = Resolver::from_conf(conf);
+
+            assert!(resolver.lookup_host("loop2-a.example").await.is_err());
+            let recovered = resolver.lookup_host("loop2-a.example").await.unwrap();
+            assert_eq!(recovered, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 100))]);
 
             server_task.await;
+        });
+    }
+
+    #[test]
+    fn edns_badvers_header_only_formerr_and_refused_failover() {
+        awak::block_on(async {
+            let srv1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr1 = srv1.local_addr().unwrap();
+            let srv2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr2 = srv2.local_addr().unwrap();
+
+            // Server 1:
+            // - 1st packet (EDNS): replies with 12-byte header-only FORMERR (qdcount == 0)
+            // - 2nd packet (no EDNS): replies with REFUSED -> triggers failover to Server 2
+            let task1 = awak::spawn(async move {
+                let mut buf = [0u8; 512];
+                let (len, peer) = srv1.recv_from(&mut buf).await.unwrap();
+                let req1 = Message::from_octets(&buf[..len]).unwrap();
+                assert_eq!(req1.header_counts().arcount(), 1);
+                let mut hdr_only = MessageBuilder::new_vec();
+                hdr_only.header_mut().set_id(req1.header().id());
+                hdr_only.header_mut().set_qr(true);
+                hdr_only.header_mut().set_rcode(Rcode::FORMERR);
+                srv1.send_to(&hdr_only.finish(), peer).await.unwrap();
+
+                let (len, peer) = srv1.recv_from(&mut buf).await.unwrap();
+                let req2 = Message::from_octets(&buf[..len]).unwrap();
+                assert_eq!(req2.header_counts().arcount(), 0);
+                let refused = build_dns_reply(&buf[..len], Rcode::REFUSED, false, false, &[]);
+                srv1.send_to(&refused, peer).await.unwrap();
+            });
+
+            // Server 2:
+            // - 1st packet (EDNS): replies with EDNS OptRcode::BADVERS
+            // - 2nd packet (no EDNS): replies with NOERROR + A record
+            let task2 = awak::spawn(async move {
+                let mut buf = [0u8; 512];
+                let (len, peer) = srv2.recv_from(&mut buf).await.unwrap();
+                let req1 = Message::from_octets(&buf[..len]).unwrap();
+                assert_eq!(req1.header_counts().arcount(), 1);
+                let q = req1.first_question().unwrap();
+                let mut builder = MessageBuilder::new_vec();
+                builder.header_mut().set_id(req1.header().id());
+                builder.header_mut().set_qr(true);
+                let mut qb = builder.question();
+                qb.push(q).unwrap();
+                let mut add = qb.additional();
+                add.opt(|opt| {
+                    opt.set_rcode(OptRcode::BADVERS);
+                    Ok(())
+                })
+                .unwrap();
+                srv2.send_to(&add.finish(), peer).await.unwrap();
+
+                let (len, peer) = srv2.recv_from(&mut buf).await.unwrap();
+                let req2 = Message::from_octets(&buf[..len]).unwrap();
+                assert_eq!(req2.header_counts().arcount(), 0);
+                let ok = build_dns_reply(
+                    &buf[..len],
+                    Rcode::NOERROR,
+                    false,
+                    false,
+                    &[(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)), 60)],
+                );
+                srv2.send_to(&ok, peer).await.unwrap();
+            });
+
+            let mut conf = ResolvConf::new();
+            conf.options.attempts = 1;
+            conf.options.ip_strategy = IpStrategy::Ipv4Only;
+            conf.servers.push(ServerConf::new(addr1, Transport::Udp));
+            conf.servers.push(ServerConf::new(addr2, Transport::Udp));
+            let resolver = Resolver::from_conf(conf);
+
+            let ips = resolver.lookup_host("edns-failover.example").await.unwrap();
+            assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))]);
+
+            task1.await;
+            task2.await;
+        });
+    }
+
+    #[test]
+    fn options_timeout_applies_without_finalize() {
+        awak::block_on(async {
+            let silent_server = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = silent_server.local_addr().unwrap();
+
+            let mut conf = ResolvConf::new();
+            conf.options.timeout = Duration::from_millis(60);
+            conf.options.attempts = 1;
+            conf.options.ip_strategy = IpStrategy::Ipv4Only;
+            conf.servers.push(ServerConf::new(addr, Transport::Udp));
+            let resolver = Resolver::from_conf(conf);
+
+            let started = std::time::Instant::now();
+            let err = resolver.lookup_host("silent.example").await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(
+                started.elapsed() < Duration::from_millis(800),
+                "expected ~60ms timeout without finalize(), took {:?}",
+                started.elapsed()
+            );
+        });
+    }
+
+    #[test]
+    fn ipv6_upstream_udp_tcp_and_dual_stack_aaaa_only() {
+        awak::block_on(async {
+            let Ok(udp_server) = UdpSocket::bind("[::1]:0") else {
+                // Skip gracefully on environments where IPv6 loopback is disabled.
+                return;
+            };
+            let udp_addr = udp_server.local_addr().unwrap();
+            let tcp_listener = TcpListener::bind("[::1]:0").await.unwrap();
+            let tcp_addr = tcp_listener.local_addr().unwrap();
+
+            let v6_udp = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x10));
+            let v6_tcp = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x20));
+
+            let udp_task = awak::spawn(async move {
+                let mut buf = [0u8; 512];
+                // 1) v6-udp.example (dual-stack: AAAA -> v6_udp, A -> NODATA empty NOERROR)
+                for _ in 0..2 {
+                    let (len, peer) = udp_server.recv_from(&mut buf).await.unwrap();
+                    let reply =
+                        build_dns_reply(&buf[..len], Rcode::NOERROR, false, false, &[(v6_udp, 60)]);
+                    udp_server.send_to(&reply, peer).await.unwrap();
+                }
+                // 2) v6-tcp.example (dual-stack: UDP truncated -> falls back to IPv6 TCP)
+                for _ in 0..2 {
+                    let (len, peer) = udp_server.recv_from(&mut buf).await.unwrap();
+                    let reply = build_dns_reply(&buf[..len], Rcode::NOERROR, true, false, &[]);
+                    udp_server.send_to(&reply, peer).await.unwrap();
+                }
+            });
+
+            let tcp_task = awak::spawn(async move {
+                for _ in 0..2 {
+                    let (mut stream, _) = tcp_listener.accept().await.unwrap();
+                    let mut len_buf = [0u8; 2];
+                    stream.read_exact(&mut len_buf).await.unwrap();
+                    let qlen = u16::from_be_bytes(len_buf) as usize;
+                    let mut qbuf = vec![0u8; qlen];
+                    stream.read_exact(&mut qbuf).await.unwrap();
+
+                    let reply =
+                        build_dns_reply(&qbuf, Rcode::NOERROR, false, false, &[(v6_tcp, 60)]);
+                    let rlen = (reply.len() as u16).to_be_bytes();
+                    stream.write_all(&rlen).await.unwrap();
+                    stream.write_all(&reply).await.unwrap();
+                }
+            });
+
+            let mut conf = ResolvConf::new();
+            conf.options.attempts = 1;
+            conf.servers.push(ServerConf::new(udp_addr, Transport::Udp));
+            conf.servers.push(ServerConf::new(tcp_addr, Transport::Tcp));
+            let resolver = Resolver::from_conf(conf);
+
+            assert_eq!(
+                resolver.lookup_host("v6-udp.example").await.unwrap(),
+                vec![v6_udp]
+            );
+            assert_eq!(
+                resolver.lookup_host("v6-tcp.example").await.unwrap(),
+                vec![v6_tcp]
+            );
+
+            udp_task.await;
+            tcp_task.await;
         });
     }
 }

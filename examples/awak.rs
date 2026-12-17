@@ -6,7 +6,7 @@ fn main() -> io::Result<()> {
 
     awak::block_on(async {
         let ips = resolver.lookup_host("baidu.com").await?;
-        println!("ips: {:?}", ips);
+        println!("ips: {ips:?}");
         Ok(())
     })
 }
