@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Deref;
@@ -23,21 +24,55 @@ mod host;
 use cache::DnsCache;
 pub use conf::{Error as ConfError, IpStrategy, ResolvConf, ResolvOptions, ServerConf, Transport};
 
-//------------ Resolver ------------------------------------------------------
-
-#[derive(Clone)]
-pub struct Resolver {
-    inner: Arc<ResolverInner>,
+/// Custom outbound socket factory (e.g. for binding sockets to a physical network interface).
+pub trait Connector: Send + Sync + 'static {
+    fn connect_udp(&self, addr: SocketAddr) -> io::Result<UdpSocket>;
+    fn connect_tcp(&self, addr: SocketAddr) -> impl Future<Output = io::Result<TcpStream>> + Send;
 }
 
-struct ResolverInner {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultConnector;
+
+impl Connector for DefaultConnector {
+    fn connect_udp(&self, addr: SocketAddr) -> io::Result<UdpSocket> {
+        let local: SocketAddr = if addr.is_ipv4() {
+            ([0u8; 4], 0).into()
+        } else {
+            ([0u16; 8], 0).into()
+        };
+        let sock = UdpSocket::bind(local)?;
+        sock.connect(addr)?;
+        Ok(sock)
+    }
+
+    fn connect_tcp(&self, addr: SocketAddr) -> impl Future<Output = io::Result<TcpStream>> + Send {
+        TcpStream::connect(addr)
+    }
+}
+
+//------------ Resolver ------------------------------------------------------
+
+pub struct Resolver<C = DefaultConnector> {
+    inner: Arc<ResolverInner<C>>,
+}
+
+impl<C> Clone for Resolver<C> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+struct ResolverInner<C> {
     preferred: ServerList,
     stream: ServerList,
     options: ResolvOptions,
     cache: DnsCache,
+    connector: C,
 }
 
-impl Resolver {
+impl Resolver<DefaultConnector> {
     pub fn new() -> Self {
         Self::from_conf(ResolvConf::default())
     }
@@ -52,7 +87,32 @@ impl Resolver {
                 stream,
                 options: conf.options,
                 cache,
+                connector: DefaultConnector,
             }),
+        }
+    }
+}
+
+impl<C: Connector> Resolver<C> {
+    pub fn with_connector<C2: Connector>(self, connector: C2) -> Resolver<C2> {
+        let inner = match Arc::try_unwrap(self.inner) {
+            Ok(inner) => ResolverInner {
+                preferred: inner.preferred,
+                stream: inner.stream,
+                options: inner.options,
+                cache: inner.cache,
+                connector,
+            },
+            Err(arc) => ResolverInner {
+                preferred: arc.preferred.clone(),
+                stream: arc.stream.clone(),
+                cache: DnsCache::new(arc.options.cache_size),
+                options: arc.options.clone(),
+                connector,
+            },
+        };
+        Resolver {
+            inner: Arc::new(inner),
         }
     }
 
@@ -96,7 +156,7 @@ impl Resolver {
                 move || async move {
                     let q = Question::new(orig_qname, qtype, qclass);
                     Query::new(&resolver)?
-                        .run(Query::create_message(q, resolver.options().recurse))
+                        .run(Query::<C>::create_message(q, resolver.options().recurse))
                         .await
                 },
             )
@@ -112,7 +172,7 @@ impl Resolver {
     }
 }
 
-impl Default for Resolver {
+impl Default for Resolver<DefaultConnector> {
     fn default() -> Self {
         Self::new()
     }
@@ -120,16 +180,16 @@ impl Default for Resolver {
 
 //------------ Query ---------------------------------------------------------
 
-struct Query<'a> {
-    resolver: &'a Resolver,
+struct Query<'a, C> {
+    resolver: &'a Resolver<C>,
     preferred: bool,
     attempt: usize,
     counter: ServerListCounter,
     error: io::Result<Answer>,
 }
 
-impl<'a> Query<'a> {
-    fn new(resolver: &'a Resolver) -> io::Result<Self> {
+impl<'a, C: Connector> Query<'a, C> {
+    fn new(resolver: &'a Resolver<C>) -> io::Result<Self> {
         let (preferred, counter) =
             if resolver.options().use_vc || resolver.inner.preferred.is_empty() {
                 if resolver.inner.stream.is_empty() {
@@ -180,6 +240,7 @@ impl<'a> Query<'a> {
                         && !self.resolver.options().ign_tc
                         && self.switch_to_stream()
                     {
+                        self.error = Ok(answer);
                         continue;
                     } else {
                         return Ok(answer);
@@ -205,7 +266,7 @@ impl<'a> Query<'a> {
     async fn run_query(&self, message: &mut QueryMessage, manage_edns: bool) -> io::Result<Answer> {
         let server = self.current_server();
         server.prepare_message(message, manage_edns);
-        server.query(message).await
+        server.query(message, &self.resolver.inner.connector).await
     }
 
     fn current_server(&self) -> &ServerInfo {
@@ -323,6 +384,15 @@ struct ServerInfo {
     edns: AtomicBool,
 }
 
+impl Clone for ServerInfo {
+    fn clone(&self) -> Self {
+        Self {
+            conf: self.conf.clone(),
+            edns: AtomicBool::new(self.does_edns()),
+        }
+    }
+}
+
 impl ServerInfo {
     fn new(conf: ServerConf) -> Self {
         Self {
@@ -354,19 +424,19 @@ impl ServerInfo {
         }
     }
 
-    async fn query(&self, query: &QueryMessage) -> io::Result<Answer> {
+    async fn query<C: Connector>(&self, query: &QueryMessage, connector: &C) -> io::Result<Answer> {
         let res = match self.conf.transport {
             Transport::Udp => {
                 timeout(
                     self.conf.request_timeout,
-                    Self::udp_query(query, self.conf.addr, self.conf.recv_size),
+                    Self::udp_query(connector, query, self.conf.addr, self.conf.recv_size),
                 )
                 .await
             }
             Transport::Tcp => {
                 timeout(
                     self.conf.request_timeout,
-                    Self::tcp_query(query, self.conf.addr),
+                    Self::tcp_query(connector, query, self.conf.addr),
                 )
                 .await
             }
@@ -377,8 +447,12 @@ impl ServerInfo {
         }
     }
 
-    async fn tcp_query(query: &QueryMessage, addr: SocketAddr) -> io::Result<Answer> {
-        let sock = &mut TcpStream::connect(addr).await?;
+    async fn tcp_query<C: Connector>(
+        connector: &C,
+        query: &QueryMessage,
+        addr: SocketAddr,
+    ) -> io::Result<Answer> {
+        let sock = &mut connector.connect_tcp(addr).await?;
         sock.write_all(query.as_target().as_stream_slice()).await?;
         let query_msg = query.as_message();
 
@@ -398,13 +472,13 @@ impl ServerInfo {
         }
     }
 
-    async fn udp_query(
+    async fn udp_query<C: Connector>(
+        connector: &C,
         query: &QueryMessage,
         addr: SocketAddr,
         recv_size: usize,
     ) -> io::Result<Answer> {
-        let sock = Self::udp_bind(addr.is_ipv4())?;
-        sock.connect(addr)?;
+        let sock = connector.connect_udp(addr)?;
         let dgram = query.as_target().as_dgram_slice();
         let sent = sock.send(dgram).await?;
         if sent != dgram.len() {
@@ -448,21 +522,21 @@ impl ServerInfo {
 
         answer.is_answer(query)
     }
-
-    fn udp_bind(v4: bool) -> io::Result<UdpSocket> {
-        let local: SocketAddr = if v4 {
-            ([0u8; 4], 0).into()
-        } else {
-            ([0u16; 8], 0).into()
-        };
-        UdpSocket::bind(local)
-    }
 }
 
 #[derive(Debug)]
 struct ServerList {
     servers: Vec<ServerInfo>,
     start: AtomicUsize,
+}
+
+impl Clone for ServerList {
+    fn clone(&self) -> Self {
+        Self {
+            servers: self.servers.clone(),
+            start: AtomicUsize::new(self.start.load(Ordering::Relaxed)),
+        }
+    }
 }
 
 impl ServerList {
@@ -1464,6 +1538,71 @@ mod tests {
 
             udp_task.await;
             tcp_task.await;
+        });
+    }
+
+    #[test]
+    fn custom_connector_and_truncated_udp_fallback_when_tcp_closed() {
+        #[derive(Default)]
+        struct CountingConnector {
+            udp_calls: Arc<AtomicUsize>,
+            tcp_calls: Arc<AtomicUsize>,
+        }
+
+        impl Connector for CountingConnector {
+            fn connect_udp(&self, addr: SocketAddr) -> io::Result<UdpSocket> {
+                self.udp_calls.fetch_add(1, Ordering::Relaxed);
+                DefaultConnector.connect_udp(addr)
+            }
+
+            fn connect_tcp(
+                &self,
+                addr: SocketAddr,
+            ) -> impl Future<Output = io::Result<TcpStream>> + Send {
+                self.tcp_calls.fetch_add(1, Ordering::Relaxed);
+                DefaultConnector.connect_tcp(addr)
+            }
+        }
+
+        awak::block_on(async {
+            let udp_srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = udp_srv.local_addr().unwrap();
+            let expected_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
+
+            let udp_task = awak::spawn(async move {
+                let mut buf = [0u8; 512];
+                let (len, peer) = udp_srv.recv_from(&mut buf).await.unwrap();
+                // Reply with TC=1 while no TCP server is listening on `addr`.
+                let reply = build_dns_reply(
+                    &buf[..len],
+                    Rcode::NOERROR,
+                    true,
+                    false,
+                    &[(expected_ip, 60)],
+                );
+                udp_srv.send_to(&reply, peer).await.unwrap();
+            });
+
+            let mut conf = ResolvConf::new();
+            conf.options.timeout = Duration::from_millis(500);
+            conf.options.attempts = 1;
+            conf.servers.push(ServerConf::new(addr, Transport::Udp));
+            conf.servers.push(ServerConf::new(addr, Transport::Tcp));
+            conf.finalize();
+
+            let connector = CountingConnector::default();
+            let udp_calls = Arc::clone(&connector.udp_calls);
+            let tcp_calls = Arc::clone(&connector.tcp_calls);
+            let resolver = Resolver::from_conf(conf).with_connector(connector);
+
+            let qname = Name::<Bytes>::from_str("tc-fallback.example").unwrap();
+            let ans = resolver.query((&qname, Rtype::A)).await.unwrap();
+            assert!(ans.is_truncated());
+            assert_eq!(udp_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(tcp_calls.load(Ordering::Relaxed), 1);
+            assert!(ans.as_slice().len() >= 12);
+
+            udp_task.await;
         });
     }
 }

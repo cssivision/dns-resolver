@@ -9,9 +9,12 @@ use domain::base::iana::{OptRcode, Rtype};
 use domain::base::name::Name;
 use domain::rdata::{Aaaa, A};
 
-use crate::{Answer, IpStrategy, Resolver};
+use crate::{Answer, Connector, IpStrategy, Resolver};
 
-pub(crate) async fn lookup_host(resolver: &Resolver, host: &str) -> io::Result<Vec<IpAddr>> {
+pub(crate) async fn lookup_host<C: Connector>(
+    resolver: &Resolver<C>,
+    host: &str,
+) -> io::Result<Vec<IpAddr>> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![ip]);
     }
